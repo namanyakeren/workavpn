@@ -7,6 +7,8 @@ dikemas sebagai AppImage. Engine memakai `openvpn3` atau `openvpn` yang sudah te
 
 - Deteksi otomatis engine: **OpenVPN 3 (`openvpn3`)** dipakai bila terpasang, jika tidak
   memakai **OpenVPN 2 (`openvpn`)**. Bila keduanya ada, engine bisa dipilih di panel kiri.
+- Menyambung dari **file `.ovpn`/`.conf`** langsung, atau (untuk OpenVPN 3) dari **profil
+  yang sudah terdaftar** di `openvpn3 configs-list`.
 - Daftar konfigurasi `.ovpn`/`.conf` dari folder pilihan, lihat & edit isi file, simpan.
 - Hubungkan / putuskan / restart koneksi (OpenVPN 2 lewat `pkexec`, OpenVPN 3 lewat
   service `openvpn3` sebagai user).
@@ -33,6 +35,18 @@ Fedora: `sudo dnf install openvpn3 traceroute curl`
 Arch: `sudo pacman -S openvpn3 traceroute curl`
 
 Untuk OpenVPN 3, pastikan service `openvpn3` aktif dan user ada di grup `openvpn`.
+
+## Profil OpenVPN 3
+
+Profil yang sudah terdaftar muncul di panel kiri pada bagian **Profil terdaftar**.
+Daftarkan sekali dari terminal, lalu bisa dipakai dari aplikasi tanpa memilih file:
+
+```bash
+openvpn3 config-import --config ~/namafile.ovpn --name NAMA-PROFIL
+openvpn3 configs-list
+```
+
+Profil hanya tersedia untuk engine OpenVPN 3; engine OpenVPN 2 selalu memakai file.
 
 ## Build
 

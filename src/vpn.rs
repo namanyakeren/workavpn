@@ -65,7 +65,7 @@ struct Shared {
     bytes_out: u64,
     since: Option<Instant>,
     auth: Option<String>,
-    config: Option<PathBuf>,
+    config: Option<Target>,
     error: Option<String>,
     log: Vec<String>,
     stopping: bool,
@@ -94,7 +94,7 @@ pub struct Snapshot {
     pub bytes_out: u64,
     pub since: Option<Instant>,
     pub auth: Option<String>,
-    pub config: Option<PathBuf>,
+    pub config: Option<Target>,
     pub error: Option<String>,
     pub log: Vec<String>,
 }
@@ -113,6 +113,23 @@ pub struct Vpn {
     child: Option<Child>,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Target {
+    /// File .ovpn/.conf di disk.
+    File(PathBuf),
+    /// Profil di config manager openvpn3.
+    Profile(String),
+}
+
+impl Target {
+    pub fn label(&self) -> String {
+        match self {
+            Target::File(p) => p.display().to_string(),
+            Target::Profile(name) => format!("{name} (profil)"),
+        }
+    }
+}
+
 impl Vpn {
     pub fn new() -> Self {
         Self {
@@ -127,7 +144,7 @@ impl Vpn {
         }
     }
 
-    pub fn start(&mut self, config: &Path, engine: Engine, ctx: egui::Context) {
+    pub fn start(&mut self, target: &Target, engine: Engine, ctx: egui::Context) {
         self.stop();
         self.engine = engine;
         self.v3_poller = false;
@@ -142,17 +159,21 @@ impl Vpn {
             s.auth = None;
             s.error = None;
             s.log.clear();
-            s.config = Some(config.to_path_buf());
+            s.config = Some(target.clone());
             s.stopping = false;
         }
 
         match engine {
-            Engine::V2 => self.start_v2(config, ctx),
-            Engine::V3 => self.start_v3(config, ctx),
+            Engine::V2 => self.start_v2(target, ctx),
+            Engine::V3 => self.start_v3(target, ctx),
         }
     }
 
-    fn start_v2(&mut self, config: &Path, ctx: egui::Context) {
+    fn start_v2(&mut self, target: &Target, ctx: egui::Context) {
+        let Target::File(config) = target else {
+            self.set_error("Engine OpenVPN 2 hanya bisa memakai file .ovpn, bukan profil.");
+            return;
+        };
         let Some(bin) = find_bin("openvpn") else {
             self.set_error("OpenVPN tidak ditemukan. Install paket openvpn lebih dulu.");
             return;
@@ -196,16 +217,24 @@ impl Vpn {
         }
     }
 
-    fn start_v3(&mut self, config: &Path, ctx: egui::Context) {
+    fn start_v3(&mut self, target: &Target, ctx: egui::Context) {
         let Some(bin) = find_bin("openvpn3") else {
             self.set_error("openvpn3 tidak ditemukan.");
             return;
         };
-        let path = config.canonicalize().unwrap_or_else(|_| config.to_path_buf());
+        // Argumen `--config`: path file atau nama profil di config manager.
+        let (arg, interactive) = match target {
+            Target::File(path) => {
+                let path = path.canonicalize().unwrap_or_else(|_| path.clone());
+                let interactive = needs_credentials(&path);
+                (path.to_string_lossy().to_string(), interactive)
+            }
+            Target::Profile(name) => (name.clone(), profile_needs_credentials(&bin, name)),
+        };
 
         // Jangan buka tunnel kedua untuk konfigurasi yang sudah tersambung:
         // dua sesi ke server yang sama berebut subnet dan rute yang sama.
-        if let Some(session) = v3_open_session(&bin, &path) {
+        if let Some(session) = v3_open_session(&bin, &arg) {
             *self.v3_session.lock().unwrap() = Some(session.clone());
             {
                 let mut s = self.shared.lock().unwrap();
@@ -220,27 +249,28 @@ impl Vpn {
             return;
         }
 
-        let interactive = needs_credentials(&path);
         if interactive {
             let mut s = self.shared.lock().unwrap();
             s.auth = Some("Auth".into());
             s.log.push("openvpn3 menunggu username/password.".into());
         }
 
-        let spawned = Command::new(bin)
-            .arg("session-start")
+        let mut cmd = Command::new(bin);
+        cmd.arg("session-start")
             .arg("--config")
-            .arg(&path)
+            .arg(&arg)
             .arg("--background")
-            .current_dir(path.parent().unwrap_or_else(|| Path::new(".")))
             .stdin(if interactive {
                 Stdio::piped()
             } else {
                 Stdio::null()
             })
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn();
+            .stderr(Stdio::piped());
+        if let Target::File(path) = target {
+            cmd.current_dir(path.parent().unwrap_or_else(|| Path::new(".")));
+        }
+        let spawned = cmd.spawn();
 
         match spawned {
             Ok(mut c) => {
@@ -378,15 +408,16 @@ impl Vpn {
                 }
                 None => {
                     if let Some(cfg) = self.shared.lock().unwrap().config.clone() {
-                        cmd.arg("session-manage").arg("--config").arg(cfg);
+                        let arg = match cfg {
+                            Target::File(p) => p.to_string_lossy().to_string(),
+                            Target::Profile(name) => name,
+                        };
+                        cmd.arg("session-manage").arg("--config").arg(arg);
                         cmd.arg("--disconnect");
                     }
                 }
             }
-            let _ = cmd
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
+            let _ = cmd.stdout(Stdio::null()).stderr(Stdio::null()).status();
         }
         *self.v3_session.lock().unwrap() = None;
         self.v3_poller = false;
@@ -678,11 +709,7 @@ fn push_log(s: &mut Shared, line: String) {
     }
 }
 
-fn pipe_lines<R: Read + Send + 'static>(
-    reader: R,
-    shared: Arc<Mutex<Shared>>,
-    ctx: egui::Context,
-) {
+fn pipe_lines<R: Read + Send + 'static>(reader: R, shared: Arc<Mutex<Shared>>, ctx: egui::Context) {
     thread::spawn(move || {
         for line in BufReader::new(reader).lines().map_while(Result::ok) {
             if line.trim().is_empty() {
@@ -718,14 +745,29 @@ enum V3Lookup {
     Status(Option<String>),
 }
 
-/// Path sesi openvpn3 yang sudah berjalan untuk konfigurasi ini.
-fn v3_open_session(bin: &Path, config: &Path) -> Option<String> {
+/// Path sesi openvpn3 yang sudah berjalan untuk konfigurasi ini
+/// (argumen `--config`: path file atau nama profil).
+fn v3_open_session(bin: &Path, config: &str) -> Option<String> {
     let out = Command::new(bin).arg("sessions-list").output().ok()?;
     if !out.status.success() {
         return None;
     }
     let text = String::from_utf8_lossy(&out.stdout);
-    find_v3_session(&text, &config.to_string_lossy()).map(str::to_string)
+    find_v3_session(&text, config).map(str::to_string)
+}
+
+/// Nama profil yang terdaftar di config manager openvpn3.
+pub fn v3_profiles() -> Vec<String> {
+    let Some(bin) = find_bin("openvpn3") else {
+        return Vec::new();
+    };
+    let Ok(out) = Command::new(bin).args(["configs-list", "--json"]).output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    json_strings(&String::from_utf8_lossy(&out.stdout), "name")
 }
 
 /// Cari path sesi dengan "Config name" tertentu di output `openvpn3 sessions-list`.
@@ -795,10 +837,7 @@ fn map_v3_status(status: Option<&str>) -> Status {
     if lower.contains("failed") || lower.contains("error") {
         return Status::Error;
     }
-    if lower.contains("terminated")
-        || lower.contains("disconnected")
-        || lower.contains("closed")
-    {
+    if lower.contains("terminated") || lower.contains("disconnected") || lower.contains("closed") {
         return Status::Disconnected;
     }
     Status::Connecting
@@ -825,11 +864,35 @@ fn json_u64(text: &str, key: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// Semua nilai string untuk `key` pada JSON openvpn3 (format `"key" : "value"`).
+fn json_strings(text: &str, key: &str) -> Vec<String> {
+    let pattern = format!("\"{key}\"");
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find(&pattern) {
+        rest = &rest[i + pattern.len()..];
+        let Some(after) = rest.trim_start().strip_prefix(':') else {
+            continue;
+        };
+        let Some(after) = after.trim_start().strip_prefix('"') else {
+            continue;
+        };
+        if let Some(end) = after.find('"') {
+            out.push(after[..end].to_string());
+            rest = &after[end..];
+        }
+    }
+    out
+}
+
 /// Konfigurasi minta username/password interaktif (tanpa file kredensial).
 fn needs_credentials(path: &Path) -> bool {
-    let Ok(text) = fs::read_to_string(path) else {
-        return false;
-    };
+    fs::read_to_string(path)
+        .map(|text| needs_credentials_text(&text))
+        .unwrap_or(false)
+}
+
+fn needs_credentials_text(text: &str) -> bool {
     if text.contains("<auth-user-pass>") {
         return false;
     }
@@ -842,14 +905,23 @@ fn needs_credentials(path: &Path) -> bool {
         })
 }
 
+/// Sama seperti `needs_credentials`, untuk profil di config manager.
+fn profile_needs_credentials(bin: &Path, name: &str) -> bool {
+    Command::new(bin)
+        .args(["config-dump", "--config", name])
+        .output()
+        .map(|out| {
+            out.status.success() && needs_credentials_text(&String::from_utf8_lossy(&out.stdout))
+        })
+        .unwrap_or(false)
+}
+
 fn find_bin(name: &str) -> Option<PathBuf> {
     let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
         .map(|p| std::env::split_paths(&p).collect())
         .unwrap_or_default();
     dirs.extend(["/usr/sbin", "/usr/local/sbin", "/sbin"].map(PathBuf::from));
-    dirs.into_iter()
-        .map(|d| d.join(name))
-        .find(|p| p.is_file())
+    dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
 fn free_port() -> Option<u16> {
@@ -914,13 +986,22 @@ Connected to: tcp:203.0.113.5:443
     #[test]
     fn parses_stats_json() {
         // Format asli openvpn3 27: tab, spasi sebelum titik dua.
-        let json = "{\n\t\"BYTES_IN\" : 171526,\n\t\"BYTES_OUT\" : 92692,\n\t\"PACKETS_IN\" : 571\n}";
+        let json =
+            "{\n\t\"BYTES_IN\" : 171526,\n\t\"BYTES_OUT\" : 92692,\n\t\"PACKETS_IN\" : 571\n}";
         assert_eq!(json_u64(json, "BYTES_IN"), Some(171526));
         assert_eq!(json_u64(json, "BYTES_OUT"), Some(92692));
         assert_eq!(json_u64(json, "PACKETS_OUT"), None);
         let compact = "{\"BYTES_IN\": 123456, \"BYTES_OUT\": 7890}";
         assert_eq!(json_u64(compact, "BYTES_IN"), Some(123456));
         assert_eq!(json_u64(compact, "BYTES_OUT"), Some(7890));
+    }
+
+    #[test]
+    fn parses_profile_names_from_json() {
+        // Keluaran asli `openvpn3 configs-list --json` (openvpn3 27).
+        let json = "{\n\t\"/net/openvpn/v3/configuration/2828\" : \n\t{\n\t\t\"acl\" : \n\t\t{\n\t\t\t\"owner\" : \"worka\"\n\t\t},\n\t\t\"name\" : \"VPNST\",\n\t\t\"valid\" : true\n\t}\n}";
+        assert_eq!(json_strings(json, "name"), vec!["VPNST".to_string()]);
+        assert!(json_strings(json, "missing").is_empty());
     }
 
     #[test]

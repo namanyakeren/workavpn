@@ -39,7 +39,8 @@ fn main() -> eframe::Result {
 struct App {
     dir: String,
     configs: Vec<PathBuf>,
-    sel: Option<PathBuf>,
+    profiles: Vec<String>,
+    sel: Option<vpn::Target>,
     text: String,
     dirty: bool,
     msg: String,
@@ -61,6 +62,7 @@ impl App {
         let mut app = Self {
             dir: std::env::var("HOME").unwrap_or_else(|_| "/".into()),
             configs: Vec::new(),
+            profiles: Vec::new(),
             sel: None,
             text: String::new(),
             dirty: false,
@@ -100,6 +102,7 @@ impl App {
             }
             Err(e) => self.msg = format!("Tidak bisa membaca {}: {e}", dir.display()),
         }
+        self.profiles = vpn::v3_profiles();
     }
 
     fn select(&mut self, path: PathBuf) {
@@ -110,7 +113,7 @@ impl App {
         match fs::read_to_string(&path) {
             Ok(text) => {
                 self.text = text;
-                self.sel = Some(path);
+                self.sel = Some(vpn::Target::File(path));
                 self.dirty = false;
                 self.msg.clear();
             }
@@ -118,11 +121,29 @@ impl App {
         }
     }
 
+    fn select_profile(&mut self, name: String) {
+        if self.dirty {
+            self.msg = "Simpan dulu perubahan sebelum pindah konfigurasi.".into();
+            return;
+        }
+        self.sel = Some(vpn::Target::Profile(name));
+        self.dirty = false;
+        self.msg.clear();
+    }
+
     fn config_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Konfigurasi");
-        let Some(path) = self.sel.clone() else {
-            ui.weak("Pilih file .ovpn/.conf di panel kiri.");
+        let Some(target) = self.sel.clone() else {
+            ui.weak("Pilih file .ovpn/.conf atau profil terdaftar di panel kiri.");
             return;
+        };
+        let path = match target {
+            vpn::Target::Profile(name) => {
+                ui.monospace(&name);
+                ui.weak("Profil dari config manager OpenVPN 3; isinya tidak diedit di sini.");
+                return;
+            }
+            vpn::Target::File(path) => path,
         };
         ui.horizontal(|ui| {
             ui.monospace(path.display().to_string());
@@ -157,7 +178,7 @@ impl App {
         ui.heading("Statistik koneksi");
         egui::Grid::new("stats")
             .num_columns(2)
-            .spacing([28.0, 4.0])
+            .spacing([20.0, 4.0])
             .show(ui, |ui| {
                 ui.label("Status");
                 ui.colored_label(status_color(snap.status), snap.status.label());
@@ -211,7 +232,7 @@ impl App {
     fn trace_ui(&mut self, ui: &mut egui::Ui) {
         ui.heading("Traceroute live");
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.trace_host).desired_width(180.0));
+            ui.add(egui::TextEdit::singleline(&mut self.trace_host).desired_width(140.0));
             let running = self.trace.running;
             if ui
                 .add_enabled(!running, egui::Button::new("Mulai"))
@@ -317,69 +338,99 @@ impl eframe::App for App {
                 ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), err);
             }
             if let Some(cfg) = &snap.config {
-                ui.weak(format!("Aktif: {}", cfg.display()));
+                ui.weak(format!("Aktif: {}", cfg.label()));
             }
             ui.add_space(4.0);
         });
 
         egui::Panel::left("configs")
-            .resizable(false)
-            .default_size(260.0)
+            .resizable(true)
+            .default_size(300.0)
             .show(ui, |ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new("Folder konfigurasi").strong());
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.dir).hint_text("/home/user/ovpn"),
-                    );
-                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                        self.refresh();
-                    }
-                    if ui.button("Muat").clicked() {
-                        self.refresh();
-                    }
-                });
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.label("Mesin:");
-                    if self.engines.is_empty() {
-                        ui.colored_label(
-                            Color32::from_rgb(0xb0, 0x30, 0x30),
-                            "openvpn/openvpn3 tidak ditemukan",
-                        );
-                    } else {
-                        ui.add_enabled_ui(!busy, |ui| {
-                            egui::ComboBox::from_id_salt("engine")
-                                .selected_text(self.engine.label())
-                                .show_ui(ui, |ui| {
-                                    for engine in &self.engines {
-                                        ui.selectable_value(
-                                            &mut self.engine,
-                                            *engine,
-                                            engine.label(),
-                                        );
-                                    }
-                                });
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("Folder konfigurasi").strong());
+                        ui.horizontal(|ui| {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.dir)
+                                    .hint_text("/home/user/ovpn"),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                self.refresh();
+                            }
+                            if ui.button("Muat").clicked() {
+                                self.refresh();
+                            }
                         });
-                    }
-                });
-                ui.separator();
-                let configs = self.configs.clone();
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    for path in configs {
-                        let name = path
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .to_string();
-                        if ui
-                            .selectable_label(self.sel.as_ref() == Some(&path), name)
-                            .clicked()
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label("Mesin:");
+                            if self.engines.is_empty() {
+                                ui.colored_label(
+                                    Color32::from_rgb(0xb0, 0x30, 0x30),
+                                    "openvpn/openvpn3 tidak ditemukan",
+                                );
+                            } else {
+                                ui.add_enabled_ui(!busy, |ui| {
+                                    egui::ComboBox::from_id_salt("engine")
+                                        .selected_text(self.engine.label())
+                                        .show_ui(ui, |ui| {
+                                            for engine in &self.engines {
+                                                ui.selectable_value(
+                                                    &mut self.engine,
+                                                    *engine,
+                                                    engine.label(),
+                                                );
+                                            }
+                                        });
+                                });
+                            }
+                        });
+                        if self.engine != vpn::Engine::V3
+                            && matches!(self.sel, Some(vpn::Target::Profile(_)))
                         {
-                            self.select(path);
+                            self.sel = None;
                         }
-                    }
-                });
+                        ui.separator();
+                        ui.label(RichText::new("Berkas .ovpn").strong());
+                        let configs = self.configs.clone();
+                        for path in configs {
+                            let name = path
+                                .file_name()
+                                .unwrap_or_default()
+                                .to_string_lossy()
+                                .to_string();
+                            let selected =
+                                self.sel.as_ref() == Some(&vpn::Target::File(path.clone()));
+                            if ui.selectable_label(selected, name).clicked() {
+                                self.select(path);
+                            }
+                        }
+                        if self.configs.is_empty() {
+                            ui.weak("Tidak ada file di folder itu.");
+                        }
+                        if self.engine == vpn::Engine::V3 {
+                            ui.separator();
+                            ui.label(RichText::new("Profil terdaftar").strong());
+                            let profiles = self.profiles.clone();
+                            for name in profiles {
+                                let selected =
+                                    self.sel.as_ref() == Some(&vpn::Target::Profile(name.clone()));
+                                if ui.selectable_label(selected, &name).clicked() {
+                                    self.select_profile(name);
+                                }
+                            }
+                            if self.profiles.is_empty() {
+                                ui.weak("Belum ada profil di config manager openvpn3.");
+                            }
+                        }
+                        ui.separator();
+                        self.stats_ui(ui, &snap);
+                        ui.separator();
+                        self.trace_ui(ui);
+                    });
             });
 
         egui::CentralPanel::default().show(ui, |ui| {
@@ -389,13 +440,9 @@ impl eframe::App for App {
                     if !self.msg.is_empty() {
                         ui.weak(&self.msg);
                     }
-                    self.config_ui(ui);
-                    ui.separator();
-                    self.stats_ui(ui, &snap);
-                    ui.separator();
                     self.speed_ui(ui);
                     ui.separator();
-                    self.trace_ui(ui);
+                    self.config_ui(ui);
                     ui.separator();
                     self.log_ui(ui, &snap);
                 });
