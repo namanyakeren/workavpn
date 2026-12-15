@@ -1,5 +1,6 @@
 mod mgmt;
 mod net;
+mod tray;
 mod vpn;
 
 use std::fs;
@@ -31,7 +32,7 @@ fn main() -> eframe::Result {
             visuals.panel_fill = Color32::from_rgb(0xf6, 0xf9, 0xf7);
             visuals.faint_bg_color = Color32::from_rgb(0xec, 0xf3, 0xef);
             cc.egui_ctx.set_visuals(visuals);
-            Ok(Box::new(App::new()))
+            Ok(Box::new(App::new(cc.egui_ctx.clone())))
         }),
     )
 }
@@ -53,12 +54,25 @@ struct App {
     speed: net::Speed,
     trace: net::Trace,
     trace_host: String,
+    hidden: bool,
+    can_hide: bool,
+    was_minimized: bool,
+    quitting: bool,
+    tray_handle: Option<ksni::blocking::Handle<tray::Tray>>,
+    tray_rx: std::sync::mpsc::Receiver<tray::Action>,
+    tray_online: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tray_last: Option<(Status, u64, u64)>,
 }
 
 impl App {
-    fn new() -> Self {
+    fn new(ctx: egui::Context) -> Self {
         let engines = vpn::available_engines();
         let engine = engines.first().copied().unwrap_or(vpn::Engine::V2);
+        let (tray_handle, tray_rx, tray_online) = tray::spawn(ctx);
+        // Wayland tidak mengizinkan aplikasi menyembunyikan jendela sendiri.
+        let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
         let mut app = Self {
             dir: std::env::var("HOME").unwrap_or_else(|_| "/".into()),
             configs: Vec::new(),
@@ -76,9 +90,48 @@ impl App {
             speed: net::Speed::new(),
             trace: net::Trace::new(),
             trace_host: "1.1.1.1".into(),
+            hidden: false,
+            can_hide: !wayland,
+            was_minimized: false,
+            quitting: false,
+            tray_handle,
+            tray_rx,
+            tray_online,
+            tray_last: None,
         };
         app.refresh();
         app
+    }
+
+    fn tray_available(&self) -> bool {
+        self.tray_handle.is_some() && self.tray_online.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    fn hide(&mut self, ctx: &egui::Context) {
+        self.hidden = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+    }
+
+    fn show(&mut self, ctx: &egui::Context) {
+        self.hidden = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    fn handle_tray_actions(&mut self, ctx: &egui::Context) {
+        while let Ok(action) = self.tray_rx.try_recv() {
+            match action {
+                tray::Action::Restore => self.show(ctx),
+                tray::Action::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    ctx.request_repaint();
+                }
+            }
+        }
     }
 
     fn refresh(&mut self) {
@@ -302,10 +355,48 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.vpn.poll();
         self.speed.poll();
         self.trace.poll();
+
+        let snap = self.vpn.snapshot();
+        let key = (snap.status, snap.bytes_in, snap.bytes_out);
+        if self.tray_last != Some(key) {
+            self.tray_last = Some(key);
+            if let Some(handle) = &self.tray_handle {
+                handle.update(|t| t.set(snap.status, snap.bytes_in, snap.bytes_out));
+            }
+        }
+        self.handle_tray_actions(ctx);
+        if self.hidden && !self.tray_available() {
+            // Jangan sampai jendela hilang tanpa ikon tray untuk membukanya lagi.
+            self.show(ctx);
+        }
+
+        if !self.quitting {
+            let close = ctx.input(|i| i.viewport().close_requested());
+            if close && self.tray_available() && self.can_hide {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                if !self.hidden {
+                    self.hide(ctx);
+                }
+            }
+            let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
+            if minimized
+                && !self.was_minimized
+                && !self.hidden
+                && self.tray_available()
+                && self.can_hide
+            {
+                self.hide(ctx);
+            }
+            self.was_minimized = minimized;
+        }
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let snap = self.vpn.snapshot();
         let busy = !matches!(snap.status, Status::Disconnected | Status::Error);
         let ctx = ui.ctx().clone();
@@ -367,6 +458,15 @@ impl eframe::App for App {
                         if let Some(cfg) = self.sel.clone() {
                             self.vpn.start(&cfg, self.engine, ctx.clone());
                         }
+                    }
+                    if self.tray_available()
+                        && self.can_hide
+                        && ui
+                            .button("Tray")
+                            .on_hover_text("Sembunyikan ke tray")
+                            .clicked()
+                    {
+                        self.hide(&ctx);
                     }
                 });
             });
@@ -509,8 +609,6 @@ impl eframe::App for App {
                     }
                 });
         }
-
-        ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
 
@@ -549,7 +647,7 @@ fn ago(at: Option<Instant>) -> String {
     }
 }
 
-fn fmt_bytes(n: u64) -> String {
+pub(crate) fn fmt_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = n as f64;
     let mut unit = 0;
