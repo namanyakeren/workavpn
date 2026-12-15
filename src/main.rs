@@ -1,0 +1,492 @@
+mod mgmt;
+mod net;
+mod vpn;
+
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, RichText};
+
+use vpn::Status;
+
+const ACCENT: Color32 = Color32::from_rgb(0x2e, 0x9e, 0x6b);
+
+fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([780.0, 620.0])
+            .with_min_inner_size([660.0, 520.0]),
+        persist_window: false,
+        ..Default::default()
+    };
+    eframe::run_native(
+        "WorkaVPN",
+        options,
+        Box::new(|cc| {
+            let mut visuals = egui::Visuals::light();
+            visuals.selection.bg_fill = ACCENT;
+            visuals.selection.stroke = egui::Stroke::new(1.0, Color32::WHITE);
+            visuals.hyperlink_color = ACCENT;
+            visuals.panel_fill = Color32::from_rgb(0xf6, 0xf9, 0xf7);
+            visuals.faint_bg_color = Color32::from_rgb(0xec, 0xf3, 0xef);
+            cc.egui_ctx.set_visuals(visuals);
+            Ok(Box::new(App::new()))
+        }),
+    )
+}
+
+struct App {
+    dir: String,
+    configs: Vec<PathBuf>,
+    sel: Option<PathBuf>,
+    text: String,
+    dirty: bool,
+    msg: String,
+    vpn: vpn::Vpn,
+    engines: Vec<vpn::Engine>,
+    engine: vpn::Engine,
+    centered: bool,
+    auth_user: String,
+    auth_pass: String,
+    speed: net::Speed,
+    trace: net::Trace,
+    trace_host: String,
+}
+
+impl App {
+    fn new() -> Self {
+        let engines = vpn::available_engines();
+        let engine = engines.first().copied().unwrap_or(vpn::Engine::V2);
+        let mut app = Self {
+            dir: std::env::var("HOME").unwrap_or_else(|_| "/".into()),
+            configs: Vec::new(),
+            sel: None,
+            text: String::new(),
+            dirty: false,
+            msg: String::new(),
+            vpn: vpn::Vpn::new(),
+            engines,
+            engine,
+            centered: false,
+            auth_user: String::new(),
+            auth_pass: String::new(),
+            speed: net::Speed::new(),
+            trace: net::Trace::new(),
+            trace_host: "1.1.1.1".into(),
+        };
+        app.refresh();
+        app
+    }
+
+    fn refresh(&mut self) {
+        self.configs.clear();
+        let dir = expand(&self.dir);
+        match fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let is_cfg = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "ovpn" | "conf"))
+                        .unwrap_or(false);
+                    if is_cfg && path.is_file() {
+                        self.configs.push(path);
+                    }
+                }
+                self.configs.sort();
+                self.msg = format!("{} konfigurasi ditemukan.", self.configs.len());
+            }
+            Err(e) => self.msg = format!("Tidak bisa membaca {}: {e}", dir.display()),
+        }
+    }
+
+    fn select(&mut self, path: PathBuf) {
+        if self.dirty {
+            self.msg = "Simpan dulu perubahan sebelum pindah konfigurasi.".into();
+            return;
+        }
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                self.text = text;
+                self.sel = Some(path);
+                self.dirty = false;
+                self.msg.clear();
+            }
+            Err(e) => self.msg = format!("Gagal membaca {}: {e}", path.display()),
+        }
+    }
+
+    fn config_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Konfigurasi");
+        let Some(path) = self.sel.clone() else {
+            ui.weak("Pilih file .ovpn/.conf di panel kiri.");
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.monospace(path.display().to_string());
+            if self.dirty {
+                ui.colored_label(Color32::from_rgb(230, 180, 60), "belum disimpan");
+            }
+            if ui
+                .add_enabled(self.dirty, egui::Button::new("Simpan"))
+                .clicked()
+            {
+                match fs::write(&path, &self.text) {
+                    Ok(_) => {
+                        self.dirty = false;
+                        self.msg = "Konfigurasi disimpan.".into();
+                    }
+                    Err(e) => self.msg = format!("Gagal menyimpan: {e}"),
+                }
+            }
+        });
+        let resp = ui.add(
+            egui::TextEdit::multiline(&mut self.text)
+                .code_editor()
+                .desired_rows(8)
+                .desired_width(f32::INFINITY),
+        );
+        if resp.changed() {
+            self.dirty = true;
+        }
+    }
+
+    fn stats_ui(&mut self, ui: &mut egui::Ui, snap: &vpn::Snapshot) {
+        ui.heading("Statistik koneksi");
+        egui::Grid::new("stats")
+            .num_columns(2)
+            .spacing([28.0, 4.0])
+            .show(ui, |ui| {
+                ui.label("Status");
+                ui.colored_label(status_color(snap.status), snap.status.label());
+                ui.end_row();
+                ui.label("Durasi");
+                ui.label(duration_label(snap.since));
+                ui.end_row();
+                ui.label("Download");
+                ui.label(fmt_bytes(snap.bytes_in));
+                ui.end_row();
+                ui.label("Upload");
+                ui.label(fmt_bytes(snap.bytes_out));
+                ui.end_row();
+                ui.label("Total data");
+                ui.label(fmt_bytes(snap.bytes_in + snap.bytes_out));
+                ui.end_row();
+            });
+    }
+
+    fn speed_ui(&mut self, ui: &mut egui::Ui) {
+        let (running, results, error) = self.speed.snapshot();
+        ui.heading("Kecepatan internet");
+        ui.weak("Jalankan sekali sebelum VPN dan sekali saat VPN terhubung untuk membandingkan.");
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(!running, egui::Button::new("Uji kecepatan"))
+                .clicked()
+            {
+                let vpn_on = self.vpn.snapshot().status == Status::Connected;
+                self.speed.test(vpn_on);
+            }
+            if running {
+                ui.spinner();
+                ui.label("Mengukur...");
+            }
+        });
+        if let Some(e) = error {
+            ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), e);
+        }
+        for (n, r) in results.iter().enumerate().rev() {
+            ui.monospace(format!(
+                "#{}  {:<9}  {:>5.0} ms  {:>7.1} Mbps",
+                n + 1,
+                if r.vpn { "via VPN" } else { "langsung" },
+                r.ping_ms,
+                r.mbps
+            ));
+        }
+    }
+
+    fn trace_ui(&mut self, ui: &mut egui::Ui) {
+        ui.heading("Traceroute live");
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.trace_host).desired_width(180.0));
+            let running = self.trace.running;
+            if ui
+                .add_enabled(!running, egui::Button::new("Mulai"))
+                .clicked()
+            {
+                let host = self.trace_host.clone();
+                self.trace.start(&host);
+            }
+            if ui.add_enabled(running, egui::Button::new("Stop")).clicked() {
+                self.trace.stop();
+            }
+        });
+        let lines = self.trace.output();
+        egui::ScrollArea::vertical()
+            .id_salt("trace_out")
+            .max_height(150.0)
+            .stick_to_bottom(true)
+            .show(ui, |ui| {
+                if lines.is_empty() {
+                    ui.weak("Belum ada output.");
+                }
+                for line in &lines {
+                    ui.monospace(line);
+                }
+            });
+    }
+
+    fn log_ui(&mut self, ui: &mut egui::Ui, snap: &vpn::Snapshot) {
+        egui::CollapsingHeader::new("Log OpenVPN (hanya di memori)")
+            .default_open(false)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("ovpn_log")
+                    .max_height(160.0)
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        for line in &snap.log {
+                            ui.monospace(line);
+                        }
+                    });
+            });
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.vpn.poll();
+        self.trace.poll();
+        let snap = self.vpn.snapshot();
+        let busy = !matches!(snap.status, Status::Disconnected | Status::Error);
+        let ctx = ui.ctx().clone();
+
+        // Pusatkan jendela pada frame pertama (diabaikan di Wayland; compositor yang atur).
+        if !self.centered {
+            let info = ctx.input(|i| i.viewport().clone());
+            if let Some(monitor) = info.monitor_size {
+                let size = info
+                    .inner_rect
+                    .map(|r| r.size())
+                    .unwrap_or_else(|| egui::vec2(780.0, 620.0));
+                let pos = ((monitor - size) * 0.5).max(egui::Vec2::ZERO);
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(pos.to_pos2()));
+                self.centered = true;
+            }
+        }
+
+        egui::Panel::top("top").show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("WorkaVPN");
+                ui.add_space(8.0);
+                ui.colored_label(
+                    status_color(snap.status),
+                    RichText::new(snap.status.label()).strong(),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add_enabled(busy, egui::Button::new("Restart")).clicked() {
+                        if let Some(cfg) = self.vpn.snapshot().config {
+                            self.vpn.start(&cfg, self.engine, ctx.clone());
+                        }
+                    }
+                    if ui
+                        .add_enabled(busy, egui::Button::new("Putuskan"))
+                        .clicked()
+                    {
+                        self.vpn.stop();
+                    }
+                    let can_connect = !busy && self.sel.is_some() && !self.engines.is_empty();
+                    let connect_button = if can_connect {
+                        egui::Button::new(RichText::new("Hubungkan").color(Color32::WHITE))
+                            .fill(ACCENT)
+                    } else {
+                        egui::Button::new("Hubungkan")
+                    };
+                    if ui.add_enabled(can_connect, connect_button).clicked() {
+                        if let Some(cfg) = self.sel.clone() {
+                            self.vpn.start(&cfg, self.engine, ctx.clone());
+                        }
+                    }
+                });
+            });
+            if let Some(err) = &snap.error {
+                ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), err);
+            }
+            if let Some(cfg) = &snap.config {
+                ui.weak(format!("Aktif: {}", cfg.display()));
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::Panel::left("configs")
+            .resizable(false)
+            .default_size(260.0)
+            .show(ui, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new("Folder konfigurasi").strong());
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.dir).hint_text("/home/user/ovpn"),
+                    );
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        self.refresh();
+                    }
+                    if ui.button("Muat").clicked() {
+                        self.refresh();
+                    }
+                });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.label("Mesin:");
+                    if self.engines.is_empty() {
+                        ui.colored_label(
+                            Color32::from_rgb(0xb0, 0x30, 0x30),
+                            "openvpn/openvpn3 tidak ditemukan",
+                        );
+                    } else {
+                        ui.add_enabled_ui(!busy, |ui| {
+                            egui::ComboBox::from_id_salt("engine")
+                                .selected_text(self.engine.label())
+                                .show_ui(ui, |ui| {
+                                    for engine in &self.engines {
+                                        ui.selectable_value(
+                                            &mut self.engine,
+                                            *engine,
+                                            engine.label(),
+                                        );
+                                    }
+                                });
+                        });
+                    }
+                });
+                ui.separator();
+                let configs = self.configs.clone();
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    for path in configs {
+                        let name = path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        if ui
+                            .selectable_label(self.sel.as_ref() == Some(&path), name)
+                            .clicked()
+                        {
+                            self.select(path);
+                        }
+                    }
+                });
+            });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if !self.msg.is_empty() {
+                        ui.weak(&self.msg);
+                    }
+                    self.config_ui(ui);
+                    ui.separator();
+                    self.stats_ui(ui, &snap);
+                    ui.separator();
+                    self.speed_ui(ui);
+                    ui.separator();
+                    self.trace_ui(ui);
+                    ui.separator();
+                    self.log_ui(ui, &snap);
+                });
+        });
+
+        if let Some(kind) = &snap.auth {
+            let is_auth = kind == "Auth";
+            egui::Window::new("Autentikasi OpenVPN")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+                .show(&ctx, |ui| {
+                    if is_auth {
+                        ui.label("Username");
+                        ui.text_edit_singleline(&mut self.auth_user);
+                    }
+                    ui.label(if is_auth {
+                        "Password"
+                    } else {
+                        "Password private key"
+                    });
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.auth_pass)
+                            .password(true)
+                            .desired_width(220.0),
+                    );
+                    if ui.button("Kirim").clicked() {
+                        let user = self.auth_user.clone();
+                        self.vpn.send_auth(kind, &user, &self.auth_pass);
+                        self.auth_pass.clear();
+                    }
+                });
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(500));
+    }
+}
+
+fn expand(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn status_color(status: Status) -> Color32 {
+    match status {
+        Status::Disconnected => Color32::from_rgb(0x6b, 0x72, 0x80),
+        Status::Connecting | Status::Stopping => Color32::from_rgb(0x9a, 0x6d, 0x00),
+        Status::Connected => Color32::from_rgb(0x1f, 0x8a, 0x5a),
+        Status::Error => Color32::from_rgb(0xb0, 0x30, 0x30),
+    }
+}
+
+fn duration_label(since: Option<Instant>) -> String {
+    let secs = since.map(|t| t.elapsed().as_secs()).unwrap_or(0);
+    format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs % 3600 / 60,
+        secs % 60
+    )
+}
+
+fn fmt_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fmt_bytes;
+
+    #[test]
+    fn bytes_formatting() {
+        assert_eq!(fmt_bytes(0), "0 B");
+        assert_eq!(fmt_bytes(1023), "1023 B");
+        assert_eq!(fmt_bytes(1024), "1.00 KB");
+        assert_eq!(fmt_bytes(1536), "1.50 KB");
+        assert_eq!(fmt_bytes(5 * 1024 * 1024), "5.00 MB");
+    }
+}

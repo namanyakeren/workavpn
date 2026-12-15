@@ -1,0 +1,68 @@
+# WorkaVPN
+
+GUI ringan untuk mengelola koneksi OpenVPN di Linux. Dibangun dengan Rust + egui,
+dikemas sebagai AppImage. Engine memakai `openvpn3` atau `openvpn` yang sudah terpasang.
+
+## Fitur
+
+- Deteksi otomatis engine: **OpenVPN 3 (`openvpn3`)** dipakai bila terpasang, jika tidak
+  memakai **OpenVPN 2 (`openvpn`)**. Bila keduanya ada, engine bisa dipilih di panel kiri.
+- Daftar konfigurasi `.ovpn`/`.conf` dari folder pilihan, lihat & edit isi file, simpan.
+- Hubungkan / putuskan / restart koneksi (OpenVPN 2 lewat `pkexec`, OpenVPN 3 lewat
+  service `openvpn3` sebagai user).
+- Statistik live: download, upload, total data, durasi (management interface untuk
+  OpenVPN 2, `session-stats` untuk OpenVPN 3).
+- Prompt username/password atau password private key saat diminta OpenVPN.
+- Uji kecepatan internet (latensi + throughput) sebelum dan sesudah VPN, hasil disimpan
+  di memori untuk dibandingkan.
+- Traceroute live.
+- Log OpenVPN hanya di memori (tidak pernah ditulis ke disk).
+
+## Kebutuhan runtime
+
+| Paket | Fungsi |
+|-------|--------|
+| `openvpn3` **atau** `openvpn` | engine koneksi (salah satu) |
+| `polkit` (`pkexec`) | hanya untuk engine OpenVPN 2 (menjalankan sebagai root) |
+| `traceroute` | fitur traceroute |
+| `curl` | uji kecepatan |
+
+Debian/Ubuntu: `sudo apt install openvpn3 traceroute curl`
+(atau `sudo apt install openvpn policykit-1 traceroute curl`)
+Fedora: `sudo dnf install openvpn3 traceroute curl`
+Arch: `sudo pacman -S openvpn3 traceroute curl`
+
+Untuk OpenVPN 3, pastikan service `openvpn3` aktif dan user ada di grup `openvpn`.
+
+## Build
+
+```bash
+cargo build --release
+./target/release/workavpn
+```
+
+## AppImage
+
+Butuh `cargo`, `curl`, dan ImageMagick (`convert`).
+
+```bash
+./packaging/build-appimage.sh
+# hasil: target/WorkaVPN-x86_64.AppImage
+```
+
+Jika distro tidak punya `libfuse2`, jalankan dengan
+`APPIMAGE_EXTRACT_AND_RUN=1 ./WorkaVPN-x86_64.AppImage`.
+
+## Tanpa jejak
+
+Aplikasi tidak membuat file log, cache, atau file pengaturan. Folder konfigurasi
+tidak diingat antar sesi (ketik ulang tiap buka). Satu-satunya penulisan ke disk
+adalah saat Anda menekan **Simpan** di editor konfigurasi, ke file yang Anda pilih.
+
+OpenVPN dijalankan sebagai proses foreground; output-nya ditangkap ke memori dan
+ditampilkan di bagian "Log OpenVPN". Bila file `.ovpn` sendiri memuat opsi
+`log`/`status`, hapus baris itu agar tidak ada yang ditulis OpenVPN.
+
+Catatan untuk engine OpenVPN 3: `openvpn3` menyimpan profil konfigurasi yang diimpor
+di config manager miliknya sendiri (perilaku engine, di luar aplikasi ini) dan service
+OpenVPN 3 menulis log sesinya sendiri. Engine OpenVPN 2 tidak meninggalkan profil.

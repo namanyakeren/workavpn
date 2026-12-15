@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=WorkaVPN
+Comment=Kelola koneksi OpenVPN di Linux
+Exec=workavpn
+Icon=workavpn
+Terminal=false
+Categories=Network;Security;
+StartupWMClass=workavpn
