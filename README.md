@@ -14,10 +14,11 @@ dikemas sebagai AppImage. Engine memakai `openvpn3` atau `openvpn` yang sudah te
   service `openvpn3` sebagai user).
 - Statistik live: download, upload, total data, durasi (management interface untuk
   OpenVPN 2, `session-stats` untuk OpenVPN 3).
-- Minimize/tutup ke tray (StatusNotifierItem/AppIndicator): ikon tray menampilkan status
-  dan total download/upload ringkas (`Terhubung ↓1.5M ↑300K`); klik ikon atau menu
-  **Tampilkan WorkaVPN** untuk membuka lagi, **Keluar** untuk keluar. Tombol **Tray** di
-  header menyembunyikan jendela secara manual.
+- Minimize/tutup ke tray (StatusNotifierItem/AppIndicator): ikon tray menampilkan status,
+  kecepatan internet live, dan total download/upload ringkas
+  (`Terhubung 42.3Mbps ↓1.5M ↑300K`); klik ikon atau menu **Tampilkan WorkaVPN** untuk
+  membuka lagi, **Keluar** untuk keluar. Tombol **Tray** di header menyembunyikan jendela
+  secara manual.
 - Prompt username/password atau password private key saat diminta OpenVPN.
 - Kecepatan internet live: latensi + throughput diukur berulang otomatis (tanpa tombol),
   jadi bisa dibandingkan sebelum dan sesudah VPN.
@@ -60,15 +61,18 @@ Profil hanya tersedia untuk engine OpenVPN 3; engine OpenVPN 2 selalu memakai fi
 Ikon tray memakai protokol StatusNotifierItem (AppIndicator):
 
 - **KDE Plasma, Cinnamon, XFCE, MATE, LXQt**: didukung bawaan.
-- **GNOME**: perlu ekstensi AppIndicator / Ubuntu AppIndicator (umumnya sudah aktif di
-  Ubuntu). Tanpa host tray, minimize dan tombol tutup bekerja biasa dan jendela tidak
-  disembunyikan.
-- **Sesi X11**: minimize, tombol tutup, atau tombol **Tray** menyembunyikan jendela dari
-  taskbar ke tray. Jika host tray hilang (mis. shell di-restart), jendela dibuka kembali
-  otomatis agar tidak yatim.
-- **Wayland**: compositor tidak mengizinkan aplikasi menyembunyikan jendelanya sendiri,
-  jadi minimize/tutup tetap perilaku standar desktop; ikon tray tetap menampilkan status
-  dan total data.
+- **GNOME**: perlu ekstensi AppIndicator dan **login ulang** setelah memasangnya:
+  `sudo apt install gnome-shell-extension-appindicator` (Debian/Ubuntu),
+  `sudo dnf install gnome-shell-extension-appindicator` (Fedora). Tanpa host tray,
+  aplikasi menampilkan petunjuk ini di header, tombol **Tray** nonaktif, dan jendela tidak
+  pernah disembunyikan (agar tidak yatim).
+- **X11 dan XWayland**: minimize, tombol tutup, atau tombol **Tray** menyembunyikan
+  jendela dari taskbar ke tray. Di sesi Wayland, aplikasi otomatis memakai XWayland bila
+  tersedia supaya hide/tampilkan-ulang bekerja. Jika host tray hilang (mis. shell
+  di-restart), jendela dibuka kembali otomatis.
+- **Wayland murni (tanpa XWayland)**: compositor tidak mengizinkan aplikasi menyembunyikan
+  jendelanya sendiri, jadi minimize/tutup tetap perilaku standar desktop; ikon tray (bila
+  host tray ada) tetap menampilkan status, kecepatan, dan total data.
 
 ## Build
 

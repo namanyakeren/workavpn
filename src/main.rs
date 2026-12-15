@@ -14,6 +14,12 @@ use vpn::Status;
 const ACCENT: Color32 = Color32::from_rgb(0x2e, 0x9e, 0x6b);
 
 fn main() -> eframe::Result {
+    // Wayland tidak mengizinkan aplikasi menyembunyikan jendela sendiri; lewat
+    // XWayland (bila ada) hide/tampilkan-ulang bekerja, sehingga minimize ke tray jalan.
+    if x11_available() {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([780.0, 620.0])
@@ -56,12 +62,13 @@ struct App {
     trace_host: String,
     hidden: bool,
     can_hide: bool,
+    gnome: bool,
     was_minimized: bool,
     quitting: bool,
     tray_handle: Option<ksni::blocking::Handle<tray::Tray>>,
     tray_rx: std::sync::mpsc::Receiver<tray::Action>,
     tray_online: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    tray_last: Option<(Status, u64, u64)>,
+    tray_last: Option<(Status, u64, u64, Option<(u32, u32)>)>,
 }
 
 impl App {
@@ -69,10 +76,13 @@ impl App {
         let engines = vpn::available_engines();
         let engine = engines.first().copied().unwrap_or(vpn::Engine::V2);
         let (tray_handle, tray_rx, tray_online) = tray::spawn(ctx);
-        // Wayland tidak mengizinkan aplikasi menyembunyikan jendela sendiri.
-        let wayland = ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
+        let gnome = ["XDG_CURRENT_DESKTOP", "DESKTOP_SESSION"]
             .iter()
-            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+            .any(|k| {
+                std::env::var(k)
+                    .map(|v| v.to_ascii_lowercase().contains("gnome"))
+                    .unwrap_or(false)
+            });
         let mut app = Self {
             dir: std::env::var("HOME").unwrap_or_else(|_| "/".into()),
             configs: Vec::new(),
@@ -91,7 +101,8 @@ impl App {
             trace: net::Trace::new(),
             trace_host: "1.1.1.1".into(),
             hidden: false,
-            can_hide: !wayland,
+            can_hide: x11_available(),
+            gnome,
             was_minimized: false,
             quitting: false,
             tray_handle,
@@ -361,11 +372,13 @@ impl eframe::App for App {
         self.trace.poll();
 
         let snap = self.vpn.snapshot();
-        let key = (snap.status, snap.bytes_in, snap.bytes_out);
+        let speed = self.speed.snapshot().0;
+        let speed_key = speed.map(|(ping, mbps)| (ping as u32, (mbps * 10.0) as u32));
+        let key = (snap.status, snap.bytes_in, snap.bytes_out, speed_key);
         if self.tray_last != Some(key) {
             self.tray_last = Some(key);
             if let Some(handle) = &self.tray_handle {
-                handle.update(|t| t.set(snap.status, snap.bytes_in, snap.bytes_out));
+                handle.update(|t| t.set(snap.status, snap.bytes_in, snap.bytes_out, speed));
             }
         }
         self.handle_tray_actions(ctx);
@@ -459,19 +472,29 @@ impl eframe::App for App {
                             self.vpn.start(&cfg, self.engine, ctx.clone());
                         }
                     }
-                    if self.tray_available()
-                        && self.can_hide
-                        && ui
-                            .button("Tray")
-                            .on_hover_text("Sembunyikan ke tray")
-                            .clicked()
-                    {
+                    let tray_ok = self.tray_available() && self.can_hide;
+                    let tray_hint = if !self.tray_available() {
+                        "Host tray tidak aktif. GNOME: pasang ekstensi AppIndicator lalu login ulang."
+                    } else if !self.can_hide {
+                        "Jendela tidak bisa disembunyikan di sesi ini."
+                    } else {
+                        "Sembunyikan ke tray"
+                    };
+                    let tray = ui
+                        .add_enabled(tray_ok, egui::Button::new("Tray"))
+                        .on_disabled_hover_text(tray_hint)
+                        .on_hover_text(tray_hint);
+                    if tray.clicked() {
                         self.hide(&ctx);
                     }
                 });
             });
             if let Some(err) = &snap.error {
                 ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), err);
+            }
+            if self.gnome && !self.tray_available() {
+                ui.weak("Minimize ke panel atas nonaktif: pasang ekstensi gnome-shell-extension-appindicator lalu login ulang.")
+                    .on_hover_text("Debian/Ubuntu: sudo apt install gnome-shell-extension-appindicator");
             }
             ui.add_space(4.0);
         });
@@ -610,6 +633,24 @@ impl eframe::App for App {
                 });
         }
     }
+}
+
+/// X11/XWayland tersedia? Hanya backend itu yang bisa hide + tampilkan ulang jendela.
+fn x11_available() -> bool {
+    let Ok(disp) = std::env::var("DISPLAY") else {
+        return false;
+    };
+    let (host, num) = disp.rsplit_once(':').unwrap_or(("", ""));
+    !host.is_empty() || local_x_socket(num).is_some()
+}
+
+fn local_x_socket(display: &str) -> Option<PathBuf> {
+    let num = display.split('.').next()?;
+    if num.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(format!("/tmp/.X11-unix/X{num}"));
+    path.exists().then_some(path)
 }
 
 fn expand(path: &str) -> PathBuf {

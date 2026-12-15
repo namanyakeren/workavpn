@@ -21,6 +21,7 @@ pub struct Tray {
     status: Status,
     bytes_in: u64,
     bytes_out: u64,
+    speed: Option<(f64, f64)>,
 }
 
 /// Handle tray + kanal aksi + status apakah host tray benar-benar tersedia.
@@ -34,6 +35,7 @@ pub fn spawn(ctx: egui::Context) -> (Option<Handle<Tray>>, Receiver<Action>, Arc
         status: Status::Disconnected,
         bytes_in: 0,
         bytes_out: 0,
+        speed: None,
     };
     // Desktop tanpa watcher StatusNotifierItem tetap jalan tanpa tray (minimize biasa).
     let handle = tray.assume_sni_available(true).spawn().ok();
@@ -41,10 +43,17 @@ pub fn spawn(ctx: egui::Context) -> (Option<Handle<Tray>>, Receiver<Action>, Arc
 }
 
 impl Tray {
-    pub fn set(&mut self, status: Status, bytes_in: u64, bytes_out: u64) {
+    pub fn set(
+        &mut self,
+        status: Status,
+        bytes_in: u64,
+        bytes_out: u64,
+        speed: Option<(f64, f64)>,
+    ) {
         self.status = status;
         self.bytes_in = bytes_in;
         self.bytes_out = bytes_out;
+        self.speed = speed;
     }
 
     fn send(&self, action: Action) {
@@ -57,7 +66,13 @@ impl Tray {
     }
 
     fn label(&self) -> String {
-        label(self.status, self.bytes_in, self.bytes_out)
+        label(self.status, self.speed, self.bytes_in, self.bytes_out)
+    }
+
+    fn speed_label(&self) -> String {
+        self.speed
+            .map(|(ping, mbps)| format!("{:.1} Mbps ({ping:.0} ms)", mbps))
+            .unwrap_or_else(|| "—".into())
     }
 }
 
@@ -78,8 +93,9 @@ impl ksni::Tray for Tray {
         ToolTip {
             title: self.title(),
             description: format!(
-                "Status: {}\nDownload: {}\nUpload: {}",
+                "Status: {}\nKecepatan: {}\nDownload: {}\nUpload: {}",
                 self.status.label(),
+                self.speed_label(),
                 crate::fmt_bytes(self.bytes_in),
                 crate::fmt_bytes(self.bytes_out)
             ),
@@ -92,7 +108,7 @@ impl ksni::Tray for Tray {
     }
 
     fn x_ayatana_label_guide(&self) -> String {
-        "Menghubungkan ↓999.9G ↑999.9G".into()
+        "Menghubungkan 999.9Mbps ↓999.9G ↑999.9G".into()
     }
 
     fn icon_accessible_desc(&self) -> String {
@@ -143,8 +159,21 @@ impl ksni::Tray for Tray {
     }
 }
 
-fn label(status: Status, rx: u64, tx: u64) -> String {
-    format!("{} ↓{} ↑{}", status.label(), fmt_short(rx), fmt_short(tx))
+fn label(status: Status, speed: Option<(f64, f64)>, rx: u64, tx: u64) -> String {
+    let mut out = status.label().to_string();
+    if let Some((_, mbps)) = speed {
+        out.push_str(&format!(" {}", fmt_mbps(mbps)));
+    }
+    out.push_str(&format!(" ↓{} ↑{}", fmt_short(rx), fmt_short(tx)));
+    out
+}
+
+fn fmt_mbps(mbps: f64) -> String {
+    if mbps >= 100.0 {
+        format!("{mbps:.0}Mbps")
+    } else {
+        format!("{mbps:.1}Mbps")
+    }
 }
 
 fn fmt_short(n: u64) -> String {
@@ -200,10 +229,17 @@ mod tests {
     #[test]
     fn label_is_compact() {
         assert_eq!(
-            label(Status::Connected, 1_572_864, 2048),
+            label(Status::Connected, Some((12.0, 42.3)), 1_572_864, 2048),
+            "Terhubung 42.3Mbps ↓1.5M ↑2.0K"
+        );
+        assert_eq!(
+            label(Status::Connected, None, 1_572_864, 2048),
             "Terhubung ↓1.5M ↑2.0K"
         );
-        assert_eq!(label(Status::Disconnected, 0, 0), "Terputus ↓0B ↑0B");
+        assert_eq!(
+            label(Status::Disconnected, Some((9.0, 5.25)), 0, 0),
+            "Terputus 5.2Mbps ↓0B ↑0B"
+        );
     }
 
     #[test]
