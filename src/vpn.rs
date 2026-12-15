@@ -202,6 +202,24 @@ impl Vpn {
             return;
         };
         let path = config.canonicalize().unwrap_or_else(|_| config.to_path_buf());
+
+        // Jangan buka tunnel kedua untuk konfigurasi yang sudah tersambung:
+        // dua sesi ke server yang sama berebut subnet dan rute yang sama.
+        if let Some(session) = v3_open_session(&bin, &path) {
+            *self.v3_session.lock().unwrap() = Some(session.clone());
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.status = Status::Connecting;
+                s.since = None;
+                push_log(
+                    &mut s,
+                    "Sesi OpenVPN3 untuk konfigurasi ini sudah berjalan; memakainya ulang.".into(),
+                );
+            }
+            self.spawn_v3_poller();
+            return;
+        }
+
         let interactive = needs_credentials(&path);
         if interactive {
             let mut s = self.shared.lock().unwrap();
@@ -700,6 +718,34 @@ enum V3Lookup {
     Status(Option<String>),
 }
 
+/// Path sesi openvpn3 yang sudah berjalan untuk konfigurasi ini.
+fn v3_open_session(bin: &Path, config: &Path) -> Option<String> {
+    let out = Command::new(bin).arg("sessions-list").output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    find_v3_session(&text, &config.to_string_lossy()).map(str::to_string)
+}
+
+/// Cari path sesi dengan "Config name" tertentu di output `openvpn3 sessions-list`.
+/// openvpn3 menambahkan sufiks "  (Config not available)" pada profil dari file.
+fn find_v3_session<'a>(text: &'a str, config: &str) -> Option<&'a str> {
+    let mut path: Option<&str> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some(p) = line.strip_prefix("Path:") {
+            path = Some(p.trim());
+        } else if let Some(name) = line.strip_prefix("Config name:") {
+            let name = name.split(" (Config").next().unwrap_or(name).trim();
+            if name == config {
+                return path;
+            }
+        }
+    }
+    None
+}
+
 fn v3_remote_status(bin: &Path, session: &str) -> V3Lookup {
     let Ok(out) = Command::new(bin).arg("sessions-list").output() else {
         return V3Lookup::Missing;
@@ -770,14 +816,12 @@ fn v3_stats(bin: &Path, session: &str) -> Option<(u64, u64)> {
     Some((json_u64(&text, "BYTES_IN")?, json_u64(&text, "BYTES_OUT")?))
 }
 
+/// openvpn3 mencetak `"BYTES_IN" : 123` (spasi sebelum titik dua).
 fn json_u64(text: &str, key: &str) -> Option<u64> {
-    let pattern = format!("\"{key}\":");
-    let start = text.find(&pattern)? + pattern.len();
-    let digits: String = text[start..]
-        .trim_start()
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect();
+    let pattern = format!("\"{key}\"");
+    let rest = text[text.find(&pattern)? + pattern.len()..].trim_start();
+    let rest = rest.strip_prefix(':')?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse().ok()
 }
 
@@ -869,9 +913,37 @@ Connected to: tcp:203.0.113.5:443
 
     #[test]
     fn parses_stats_json() {
-        let json = "{\"BYTES_IN\": 123456, \"BYTES_OUT\": 7890, \"PACKETS_IN\": 10}";
-        assert_eq!(json_u64(json, "BYTES_IN"), Some(123456));
-        assert_eq!(json_u64(json, "BYTES_OUT"), Some(7890));
+        // Format asli openvpn3 27: tab, spasi sebelum titik dua.
+        let json = "{\n\t\"BYTES_IN\" : 171526,\n\t\"BYTES_OUT\" : 92692,\n\t\"PACKETS_IN\" : 571\n}";
+        assert_eq!(json_u64(json, "BYTES_IN"), Some(171526));
+        assert_eq!(json_u64(json, "BYTES_OUT"), Some(92692));
         assert_eq!(json_u64(json, "PACKETS_OUT"), None);
+        let compact = "{\"BYTES_IN\": 123456, \"BYTES_OUT\": 7890}";
+        assert_eq!(json_u64(compact, "BYTES_IN"), Some(123456));
+        assert_eq!(json_u64(compact, "BYTES_OUT"), Some(7890));
+    }
+
+    #[test]
+    fn finds_running_session_for_config() {
+        let list = "\
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/aaa
+ Config name: /home/user/a.ovpn
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+        Path: /net/openvpn/v3/sessions/bbb
+ Config name: /home/worka/argo.ovpn  (Config not available)
+      Status: Connection, Client connected
+-----------------------------------------------------------------------------
+";
+        assert_eq!(
+            find_v3_session(list, "/home/user/a.ovpn"),
+            Some("/net/openvpn/v3/sessions/aaa")
+        );
+        assert_eq!(
+            find_v3_session(list, "/home/worka/argo.ovpn"),
+            Some("/net/openvpn/v3/sessions/bbb")
+        );
+        assert_eq!(find_v3_session(list, "/home/user/other.ovpn"), None);
     }
 }

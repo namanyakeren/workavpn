@@ -63,6 +63,14 @@ OpenVPN dijalankan sebagai proses foreground; output-nya ditangkap ke memori dan
 ditampilkan di bagian "Log OpenVPN". Bila file `.ovpn` sendiri memuat opsi
 `log`/`status`, hapus baris itu agar tidak ada yang ditulis OpenVPN.
 
-Catatan untuk engine OpenVPN 3: `openvpn3` menyimpan profil konfigurasi yang diimpor
-di config manager miliknya sendiri (perilaku engine, di luar aplikasi ini) dan service
-OpenVPN 3 menulis log sesinya sendiri. Engine OpenVPN 2 tidak meninggalkan profil.
+Catatan untuk engine OpenVPN 3: file `.ovpn` diimpor sebagai profil sekali pakai
+(`single-use`) yang dibuang lagi saat sesi berakhir, jadi tidak menetap di config
+manager. Service OpenVPN 3 tetap menulis log sesinya sendiri di `/var/lib/openvpn3`
+(perilaku engine, di luar aplikasi ini). Engine OpenVPN 2 tidak meninggalkan jejak.
+
+Bila Anda sudah tersambung lewat `openvpn3` dari terminal atau `openvpn3-session@`
+systemd, putuskan dulu sebelum menyambung dari aplikasi: dua tunnel ke server yang sama
+memakai subnet dan rute yang sama, sehingga trafik bisa keluar lewat tunnel yang salah
+dan aplikasi internal tampak tidak bisa diakses. Aplikasi memakai ulang sesi yang sudah
+berjalan hanya bila konfigurasinya sama dan terlihat oleh user Anda; sesi milik root
+(mis. `openvpn3-session@VPNST`) tidak terlihat sehingga tidak terdeteksi.
