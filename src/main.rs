@@ -183,6 +183,24 @@ impl App {
                 ui.label("Status");
                 ui.colored_label(status_color(snap.status), snap.status.label());
                 ui.end_row();
+                ui.label("Konfigurasi");
+                match snap.config.clone().or_else(|| self.sel.clone()) {
+                    Some(target) => {
+                        let full = target.label();
+                        let short = match &target {
+                            vpn::Target::File(p) => p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_else(|| full.clone()),
+                            vpn::Target::Profile(name) => name.clone(),
+                        };
+                        ui.monospace(short).on_hover_text(full);
+                    }
+                    None => {
+                        ui.weak("belum dipilih");
+                    }
+                }
+                ui.end_row();
                 ui.label("Durasi");
                 ui.label(duration_label(snap.since));
                 ui.end_row();
@@ -198,34 +216,40 @@ impl App {
             });
     }
 
-    fn speed_ui(&mut self, ui: &mut egui::Ui) {
-        let (running, results, error) = self.speed.snapshot();
+    fn speed_ui(&mut self, ui: &mut egui::Ui, status: Status) {
+        let (sample, at, error) = self.speed.snapshot();
         ui.heading("Kecepatan internet");
-        ui.weak("Jalankan sekali sebelum VPN dan sekali saat VPN terhubung untuk membandingkan.");
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(!running, egui::Button::new("Uji kecepatan"))
-                .clicked()
-            {
-                let vpn_on = self.vpn.snapshot().status == Status::Connected;
-                self.speed.test(vpn_on);
+        match sample {
+            Some((ping_ms, mbps)) => {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{mbps:.1} Mbps"))
+                            .size(26.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(RichText::new(format!("{ping_ms:.0} ms")).size(16.0));
+                });
+                ui.weak(format!(
+                    "{} · diperbarui {}",
+                    if status == Status::Connected {
+                        "via VPN"
+                    } else {
+                        "langsung"
+                    },
+                    ago(at)
+                ));
             }
-            if running {
-                ui.spinner();
-                ui.label("Mengukur...");
+            None => {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Mengukur...");
+                });
             }
-        });
+        }
         if let Some(e) = error {
             ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), e);
-        }
-        for (n, r) in results.iter().enumerate().rev() {
-            ui.monospace(format!(
-                "#{}  {:<9}  {:>5.0} ms  {:>7.1} Mbps",
-                n + 1,
-                if r.vpn { "via VPN" } else { "langsung" },
-                r.ping_ms,
-                r.mbps
-            ));
         }
     }
 
@@ -280,6 +304,7 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.vpn.poll();
+        self.speed.poll();
         self.trace.poll();
         let snap = self.vpn.snapshot();
         let busy = !matches!(snap.status, Status::Disconnected | Status::Error);
@@ -309,15 +334,26 @@ impl eframe::App for App {
                     RichText::new(snap.status.label()).strong(),
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add_enabled(busy, egui::Button::new("Restart")).clicked() {
+                    let restart = if busy {
+                        egui::Button::new(
+                            RichText::new("Restart").color(Color32::from_rgb(0x3a, 0x2f, 0x00)),
+                        )
+                        .fill(Color32::from_rgb(0xe6, 0xb8, 0x00))
+                    } else {
+                        egui::Button::new("Restart")
+                    };
+                    if ui.add_enabled(busy, restart).clicked() {
                         if let Some(cfg) = self.vpn.snapshot().config {
                             self.vpn.start(&cfg, self.engine, ctx.clone());
                         }
                     }
-                    if ui
-                        .add_enabled(busy, egui::Button::new("Putuskan"))
-                        .clicked()
-                    {
+                    let stop = if busy {
+                        egui::Button::new(RichText::new("Putuskan").color(Color32::WHITE))
+                            .fill(Color32::from_rgb(0xc0, 0x39, 0x2b))
+                    } else {
+                        egui::Button::new("Putuskan")
+                    };
+                    if ui.add_enabled(busy, stop).clicked() {
                         self.vpn.stop();
                     }
                     let can_connect = !busy && self.sel.is_some() && !self.engines.is_empty();
@@ -336,9 +372,6 @@ impl eframe::App for App {
             });
             if let Some(err) = &snap.error {
                 ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), err);
-            }
-            if let Some(cfg) = &snap.config {
-                ui.weak(format!("Aktif: {}", cfg.label()));
             }
             ui.add_space(4.0);
         });
@@ -440,7 +473,7 @@ impl eframe::App for App {
                     if !self.msg.is_empty() {
                         ui.weak(&self.msg);
                     }
-                    self.speed_ui(ui);
+                    self.speed_ui(ui, snap.status);
                     ui.separator();
                     self.config_ui(ui);
                     ui.separator();
@@ -507,6 +540,13 @@ fn duration_label(since: Option<Instant>) -> String {
         secs % 3600 / 60,
         secs % 60
     )
+}
+
+fn ago(at: Option<Instant>) -> String {
+    match at {
+        Some(t) => format!("{} s lalu", t.elapsed().as_secs()),
+        None => "—".into(),
+    }
 }
 
 fn fmt_bytes(n: u64) -> String {

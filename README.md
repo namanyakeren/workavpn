@@ -15,8 +15,8 @@ dikemas sebagai AppImage. Engine memakai `openvpn3` atau `openvpn` yang sudah te
 - Statistik live: download, upload, total data, durasi (management interface untuk
   OpenVPN 2, `session-stats` untuk OpenVPN 3).
 - Prompt username/password atau password private key saat diminta OpenVPN.
-- Uji kecepatan internet (latensi + throughput) sebelum dan sesudah VPN, hasil disimpan
-  di memori untuk dibandingkan.
+- Kecepatan internet live: latensi + throughput diukur berulang otomatis (tanpa tombol),
+  jadi bisa dibandingkan sebelum dan sesudah VPN.
 - Traceroute live.
 - Log OpenVPN hanya di memori (tidak pernah ditulis ke disk).
 
@@ -27,7 +27,7 @@ dikemas sebagai AppImage. Engine memakai `openvpn3` atau `openvpn` yang sudah te
 | `openvpn3` **atau** `openvpn` | engine koneksi (salah satu) |
 | `polkit` (`pkexec`) | hanya untuk engine OpenVPN 2 (menjalankan sebagai root) |
 | `traceroute` | fitur traceroute |
-| `curl` | uji kecepatan |
+| `curl` | monitor kecepatan |
 
 Debian/Ubuntu: `sudo apt install openvpn3 traceroute curl`
 (atau `sudo apt install openvpn policykit-1 traceroute curl`)
@@ -35,6 +35,9 @@ Fedora: `sudo dnf install openvpn3 traceroute curl`
 Arch: `sudo pacman -S openvpn3 traceroute curl`
 
 Untuk OpenVPN 3, pastikan service `openvpn3` aktif dan user ada di grup `openvpn`.
+
+Monitor kecepatan mengunduh ~3 MB dari `speed.cloudflare.com` tiap 8 detik ke
+`/dev/null` (tanpa file), jadi ada pemakaian kuota kecil selama aplikasi terbuka.
 
 ## Profil OpenVPN 3
 

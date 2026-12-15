@@ -2,89 +2,88 @@ use std::io::{BufRead, BufReader, Read};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
-
-#[derive(Clone)]
-pub struct SpeedResult {
-    pub vpn: bool,
-    pub ping_ms: f64,
-    pub mbps: f64,
-}
+use std::time::{Duration, Instant};
 
 struct Inner {
-    running: bool,
-    results: Vec<SpeedResult>,
+    sample: Option<(f64, f64)>,
+    at: Option<Instant>,
     error: Option<String>,
 }
 
-/// Uji throughput lewat curl (tanpa menulis file).
+/// Monitor kecepatan internet berulang (live) lewat curl, tanpa menulis file.
 pub struct Speed {
     inner: Arc<Mutex<Inner>>,
+    started: bool,
 }
 
 impl Speed {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(Inner {
-                running: false,
-                results: Vec::new(),
+                sample: None,
+                at: None,
                 error: None,
             })),
+            started: false,
         }
     }
 
-    pub fn snapshot(&self) -> (bool, Vec<SpeedResult>, Option<String>) {
-        let i = self.inner.lock().unwrap();
-        (i.running, i.results.clone(), i.error.clone())
-    }
-
-    pub fn test(&mut self, vpn: bool) {
-        {
-            let mut i = self.inner.lock().unwrap();
-            if i.running {
-                return;
-            }
-            i.running = true;
-            i.error = None;
+    /// Mulai monitor sekali; tiap siklus mengukur latensi + throughput.
+    pub fn poll(&mut self) {
+        if self.started {
+            return;
         }
+        self.started = true;
         let inner = self.inner.clone();
-        thread::spawn(move || {
+        thread::spawn(move || loop {
             let out = Command::new("curl")
                 .args([
                     "-sS",
                     "--max-time",
-                    "25",
+                    "12",
                     "-o",
                     "/dev/null",
                     "-w",
                     "%{time_connect} %{speed_download}",
-                    "https://speed.cloudflare.com/__down?bytes=10000000",
+                    "https://speed.cloudflare.com/__down?bytes=3000000",
                 ])
                 .output();
 
-            let mut i = inner.lock().unwrap();
-            i.running = false;
-            match out {
-                Ok(o) if o.status.success() => {
-                    match parse_curl(&String::from_utf8_lossy(&o.stdout)) {
-                        Some((ping_s, bytes_per_s)) => i.results.push(SpeedResult {
-                            vpn,
-                            ping_ms: ping_s * 1000.0,
-                            mbps: bytes_per_s * 8.0 / 1_000_000.0,
-                        }),
-                        None => i.error = Some("Format hasil curl tidak dikenali.".into()),
+            {
+                let mut i = inner.lock().unwrap();
+                match out {
+                    Ok(o) if o.status.success() => {
+                        match parse_curl(&String::from_utf8_lossy(&o.stdout)) {
+                            Some((ping_s, bytes_per_s)) => {
+                                i.sample = Some((ping_s, bytes_per_s));
+                                i.at = Some(Instant::now());
+                                i.error = None;
+                            }
+                            None => i.error = Some("Format hasil curl tidak dikenali.".into()),
+                        }
                     }
+                    Ok(o) => {
+                        let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        i.error = Some(if msg.is_empty() {
+                            "Uji kecepatan gagal.".into()
+                        } else {
+                            msg
+                        });
+                    }
+                    Err(e) => i.error = Some(format!("curl tidak tersedia: {e}")),
                 }
-                Ok(o) => {
-                    let msg = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                    i.error = Some(if msg.is_empty() {
-                        "Uji kecepatan gagal.".into()
-                    } else {
-                        msg
-                    });
-                }
-                Err(e) => i.error = Some(format!("curl tidak tersedia: {e}")),
             }
+            thread::sleep(Duration::from_secs(8));
         });
+    }
+
+    /// (latensi ms + Mbps, kapan sampel diambil, error)
+    pub fn snapshot(&self) -> (Option<(f64, f64)>, Option<Instant>, Option<String>) {
+        let i = self.inner.lock().unwrap();
+        let sample = i
+            .sample
+            .map(|(ping_s, bytes_per_s)| (ping_s * 1000.0, bytes_per_s * 8.0 / 1_000_000.0));
+        (sample, i.at, i.error.clone())
     }
 }
 
