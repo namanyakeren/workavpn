@@ -493,8 +493,8 @@ impl eframe::App for App {
                 ui.colored_label(Color32::from_rgb(0xb0, 0x30, 0x30), err);
             }
             if self.gnome && !self.tray_available() {
-                ui.weak("Minimize ke panel atas nonaktif: pasang ekstensi gnome-shell-extension-appindicator lalu login ulang.")
-                    .on_hover_text("Debian/Ubuntu: sudo apt install gnome-shell-extension-appindicator");
+                ui.weak("Minimize ke panel atas nonaktif: pasang & aktifkan ekstensi AppIndicator GNOME, lalu login ulang bila belum muncul.")
+                    .on_hover_text("Debian/Ubuntu: sudo apt install gnome-shell-extension-appindicator, aktifkan di aplikasi Extensions, dan pastikan gsettings org.gnome.shell disable-user-extensions bernilai false");
             }
             ui.add_space(4.0);
         });

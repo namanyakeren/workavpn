@@ -61,11 +61,14 @@ Profil hanya tersedia untuk engine OpenVPN 3; engine OpenVPN 2 selalu memakai fi
 Ikon tray memakai protokol StatusNotifierItem (AppIndicator):
 
 - **KDE Plasma, Cinnamon, XFCE, MATE, LXQt**: didukung bawaan.
-- **GNOME**: perlu ekstensi AppIndicator dan **login ulang** setelah memasangnya:
-  `sudo apt install gnome-shell-extension-appindicator` (Debian/Ubuntu),
-  `sudo dnf install gnome-shell-extension-appindicator` (Fedora). Tanpa host tray,
-  aplikasi menampilkan petunjuk ini di header, tombol **Tray** nonaktif, dan jendela tidak
-  pernah disembunyikan (agar tidak yatim).
+- **GNOME**: perlu ekstensi AppIndicator yang **aktif**: `sudo apt install
+  gnome-shell-extension-appindicator` (Debian/Ubuntu, nama ekstensi
+  `ubuntu-appindicators@ubuntu.com`), `sudo dnf install
+  gnome-shell-extension-appindicator` (Fedora). Aktifkan lewat aplikasi **Extensions**
+  atau `gnome-extensions enable <nama-ekstensi>`, dan pastikan
+  `gsettings get org.gnome.shell disable-user-extensions` bernilai `false`. Bila belum
+  muncul, **login ulang**. Tanpa host tray, aplikasi menampilkan petunjuk di header, tombol
+  **Tray** nonaktif, dan jendela tidak pernah disembunyikan (agar tidak yatim).
 - **X11 dan XWayland**: minimize, tombol tutup, atau tombol **Tray** menyembunyikan
   jendela dari taskbar ke tray. Di sesi Wayland, aplikasi otomatis memakai XWayland bila
   tersedia supaya hide/tampilkan-ulang bekerja. Jika host tray hilang (mis. shell
