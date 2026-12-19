@@ -41,8 +41,10 @@ Arch: `sudo pacman -S openvpn3 traceroute curl`
 
 Untuk OpenVPN 3, pastikan service `openvpn3` aktif dan user ada di grup `openvpn`.
 
-Monitor kecepatan mengunduh ~3 MB dari `speed.cloudflare.com` tiap 8 detik ke
-`/dev/null` (tanpa file), jadi ada pemakaian kuota kecil selama aplikasi terbuka.
+Monitor kecepatan mengunduh data uji dari `speed.cloudflare.com` ke `/dev/null` (tanpa
+file) tiap ~15 detik. Ukuran unduhan menyesuaikan kecepatan terakhir (~1,2 detik data,
+256 KB–4 MB) supaya lebih hemat kuota tanpa mengubah sifat pengukuran: latensi dari waktu
+koneksi TCP, throughput dari byte yang benar-benar diterima dibagi waktu transfer.
 
 ## Profil OpenVPN 3
 
